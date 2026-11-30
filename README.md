@@ -103,16 +103,15 @@ Powered by **Tavily Search**, automatically fetching up-to-the-minute real-world
    - `API_ID` & `API_HASH` — From [my.telegram.org](https://my.telegram.org)
    - `GROQ_API_KEY` — Free API key from [console.groq.com](https://console.groq.com)
    - `TAVILY_API_KEY` — Free API key from [tavily.com](https://tavily.com)
-   - `SESSION_KEY` — Random 32-character string for AES-256-GCM encryption
-   - `WEBHOOK_SECRET` — Random secret string for Telegram webhook validation
    - `SETUP_KEY` — Custom secret string to authorize the `/setup` endpoint
-   - `ADMIN_CODE` — 4-digit passcode for your web dashboard (`/admin`)
 4. Cloudflare provisions your Worker, Durable Object, and **Cloudflare D1 Database** automatically.
 5. **Initialize Webhook (One-Time)**:
    Visit in your browser:
    ```text
    https://<your-worker-subdomain>.workers.dev/setup?key=<YOUR_SETUP_KEY>
    ```
+   The setup page generates and saves the session encryption key, webhook secret, and admin code automatically. It displays the admin code after setup; save it to sign in at `/admin`.
+   Revisit the same setup URL if you need to see your admin code again.
 6. **Connect Your Telegram Account**:
    - Open your login bot in Telegram DM.
    - Tap **🔑 Connect Account** and enter your login code with spaces (e.g. `1 2 3 4 5`).
@@ -134,7 +133,7 @@ npx wrangler d1 create tg-ai-userbot-db
 
 # 3. Configure secrets
 cp secrets.example.json secrets.json
-# Fill in your API credentials in secrets.json
+# Fill in your API credentials and SETUP_KEY in secrets.json
 
 # 4. Upload secrets and deploy
 npx wrangler secret bulk secrets.json
@@ -143,6 +142,8 @@ npx wrangler deploy
 # 5. Initialize Webhook
 curl "https://<your-worker>.workers.dev/setup?key=<YOUR_SETUP_KEY>"
 ```
+
+`SESSION_KEY`, `WEBHOOK_SECRET`, and `ADMIN_CODE` are generated automatically and saved in Durable Object storage. You can still provide any of them as secrets to use your own values. If an existing deployment already has a `SESSION_KEY`, keep it configured so saved Telegram sessions remain decryptable.
 
 ---
 
