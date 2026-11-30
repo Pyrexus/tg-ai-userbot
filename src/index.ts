@@ -27,8 +27,8 @@ interface Env {
   GROQ_API_KEY: string
   GROQ_MODELS?: string
   TAVILY_API_KEY: string
-  SESSION_KEY: string
-  WEBHOOK_SECRET: string
+  SESSION_KEY?: string
+  WEBHOOK_SECRET?: string
   SETUP_KEY: string
   ADMIN_CODE?: string
   QUOTE_API_URL?: string
@@ -72,21 +72,30 @@ async function initTables(env: Env) {
 }
 
 /* ───────────── AES-GCM for sessions ───────────── */
-async function aesKey(env: Env) {
-  const h = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(env.SESSION_KEY))
+async function aesKey(sessionKey: string) {
+  const h = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(sessionKey))
   return crypto.subtle.importKey('raw', h, 'AES-GCM', false, ['encrypt', 'decrypt'])
 }
 const b64 = (u: Uint8Array) => btoa(String.fromCharCode(...u))
 const unb64 = (s: string) => Uint8Array.from(atob(s), c => c.charCodeAt(0))
-async function encrypt(env: Env, text: string) {
+async function encrypt(sessionKey: string, text: string) {
   const iv = crypto.getRandomValues(new Uint8Array(12))
-  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await aesKey(env), new TextEncoder().encode(text)))
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await aesKey(sessionKey), new TextEncoder().encode(text)))
   return b64(iv) + '.' + b64(ct)
 }
-async function decrypt(env: Env, blob: string) {
+async function decrypt(sessionKey: string, blob: string) {
   const [iv, ct] = blob.split('.')
-  const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(iv) }, await aesKey(env), unb64(ct))
+  const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(iv) }, await aesKey(sessionKey), unb64(ct))
   return new TextDecoder().decode(pt)
+}
+
+function generateSecret(byteLength = 32): string {
+  return Array.from(crypto.getRandomValues(new Uint8Array(byteLength)), b => b.toString(16).padStart(2, '0')).join('')
+}
+
+function generateAdminCode(): string {
+  const value = new DataView(crypto.getRandomValues(new Uint8Array(4)).buffer).getUint32(0) % 100_000_000
+  return String(value).padStart(8, '0')
 }
 
 /* ───────────── Bot API helper ───────────── */
@@ -104,6 +113,13 @@ async function bot(env: Env, method: string, body: any) {
     return r2.json().catch(() => json) as Promise<any>
   }
   return json as Promise<any>
+}
+
+async function getRuntimeSecrets(env: Env): Promise<{ adminCode: string; webhookSecret: string }> {
+  const stub = env.USERBOT.get(env.USERBOT.idFromName('solo'))
+  const response = await stub.fetch('https://do/config')
+  if (!response.ok) throw new Error('Could not load generated deployment secrets')
+  return response.json() as Promise<{ adminCode: string; webhookSecret: string }>
 }
 
 /* ───────────── HTML helpers ───────────── */
@@ -581,6 +597,15 @@ export class Userbot extends DurableObject<Env> {
 
   async fetch(req: Request): Promise<Response> {
     const url = new URL(req.url)
+    // Internal route accessed through the DO binding; not exposed by the Worker.
+    if (url.pathname === '/config') {
+      const [adminCode, webhookSecret] = await Promise.all([
+        this.managedSecret('admin_code', this.env.ADMIN_CODE, generateAdminCode),
+        this.managedSecret('webhook_secret', this.env.WEBHOOK_SECRET, generateSecret),
+        this.sessionKey(),
+      ])
+      return Response.json({ adminCode, webhookSecret }, { headers: { 'cache-control': 'no-store' } })
+    }
     if (url.pathname === '/restart') {
       try { await this.tg?.destroy() } catch {}
       this.tg = undefined
@@ -622,6 +647,23 @@ export class Userbot extends DurableObject<Env> {
       return new Response('ok')
     }
     return new Response(JSON.stringify({ error: 'not_found', pathname: url.pathname }), { status: 404, headers: { 'content-type': 'application/json' } })
+  }
+
+  private async managedSecret(key: string, configuredValue: string | undefined, generate: () => string): Promise<string> {
+    if (configuredValue) return configuredValue
+    // Keep generated keys stable across restarts, separate from encrypted sessions in D1.
+    return this.ctx.storage.transaction(async transaction => {
+      const storageKey = `generated_secret:${key}`
+      const existing = await transaction.get<string>(storageKey)
+      if (existing) return existing
+      const value = generate()
+      await transaction.put(storageKey, value)
+      return value
+    })
+  }
+
+  private sessionKey(): Promise<string> {
+    return this.managedSecret('session_key', this.env.SESSION_KEY, generateSecret)
   }
 
   // 5-minute watchdog alarm to prevent high DO duration consumption on free tier
@@ -671,7 +713,7 @@ export class Userbot extends DurableObject<Env> {
           return
         }
 
-        const session = await decrypt(this.env, rows[0][1])
+        const session = await decrypt(await this.sessionKey(), rows[0][1])
         if (this.step !== 'idle') return
         try { await this.tg?.destroy() } catch {}
         const tg = this.newClient()
@@ -853,7 +895,7 @@ export class Userbot extends DurableObject<Env> {
       return say(lockedMsg)
     }
 
-    const adminPass = this.env.ADMIN_CODE || '4847'
+    const adminPass = await this.managedSecret('admin_code', this.env.ADMIN_CODE, generateAdminCode)
     const parts = text.split(/\s+/)
     const cmd = parts[0].toLowerCase()
 
@@ -1050,7 +1092,7 @@ export class Userbot extends DurableObject<Env> {
     await dbQuery(this.env, 'DELETE FROM users')
     await dbQuery(this.env,
       "INSERT OR REPLACE INTO users (tg_id, session, created_at) VALUES (?, ?, datetime('now'))",
-      [this.uid, await encrypt(this.env, session)]
+      [this.uid, await encrypt(await this.sessionKey(), session)]
     )
 
     this.attach(this.tg!)
@@ -1510,10 +1552,10 @@ function renderLoginHtml(err = ''): string {
 <body>
   <div class="box">
     <h2>🔐 Admin Access</h2>
-    <p>Enter the 4-digit security passcode</p>
+    <p>Enter your admin passcode (shown after setup)</p>
     ${err ? `<div class="err">${esc(err)}</div>` : ''}
     <form method="GET" action="/admin">
-      <input type="password" name="code" placeholder="••••" maxlength="10" required autofocus autocomplete="off">
+      <input type="password" name="code" placeholder="••••••••" maxlength="10" required autofocus autocomplete="off">
       <button type="submit">Unlock Admin Panel</button>
     </form>
   </div>
@@ -1525,10 +1567,10 @@ function renderLoginHtml(err = ''): string {
 export default {
   async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(req.url)
-    const adminPass = env.ADMIN_CODE || '4847'
 
     // Web Admin Panel route
     if (url.pathname === '/admin') {
+      const { adminCode: adminPass } = await getRuntimeSecrets(env)
       const code = url.searchParams.get('code') || ''
       if (!code) {
         return new Response(renderLoginHtml(), { headers: { 'content-type': 'text/html;charset=UTF-8' } })
@@ -1546,6 +1588,7 @@ export default {
 
     // Web Admin CSV Backup download route
     if (url.pathname === '/admin/backup') {
+      const { adminCode: adminPass } = await getRuntimeSecrets(env)
       const code = url.searchParams.get('code') || ''
       if (code !== adminPass) {
         return new Response('Unauthorized', { status: 401 })
@@ -1588,16 +1631,22 @@ export default {
       if (url.searchParams.get('key') !== env.SETUP_KEY) return new Response('forbidden', { status: 403 })
       await initTables(env)
 
+      const { adminCode, webhookSecret } = await getRuntimeSecrets(env)
+
       const r = await bot(env, 'setWebhook', {
         url: `${url.origin}/webhook`,
-        secret_token: env.WEBHOOK_SECRET,
+        secret_token: webhookSecret,
         allowed_updates: ['message', 'callback_query'],
       })
-      return new Response('setup done: ' + JSON.stringify(r))
+      return new Response(
+        `Setup ${r?.ok ? 'complete' : 'failed'}: ${JSON.stringify(r)}\n\nAdmin dashboard code: ${adminCode}\nOpen ${url.origin}/admin and enter this code.`,
+        { headers: { 'cache-control': 'no-store', 'content-type': 'text/plain;charset=UTF-8' } },
+      )
     }
 
     if (url.pathname === '/webhook' && req.method === 'POST') {
-      if (req.headers.get('x-telegram-bot-api-secret-token') !== env.WEBHOOK_SECRET) return new Response('no', { status: 403 })
+      const { webhookSecret } = await getRuntimeSecrets(env)
+      if (req.headers.get('x-telegram-bot-api-secret-token') !== webhookSecret) return new Response('no', { status: 403 })
       const u: any = await req.json()
       const m = u.message
       const stub = env.USERBOT.get(env.USERBOT.idFromName('solo'))
