@@ -240,7 +240,7 @@ export async function handleCleanup(tg: TelegramClient, msg: any, deps: CmdDeps,
   const editBold = (text: string) => editMsg(tg, msg, peer, `<b>${deps.esc(text)}</b>`, deps.stripTags)
 
   const replyId = msg.replyToMessage?.id
-  const mode = cmd === 'purge' ? 'purge' : (cmd === 'w' || cmd === 'wipe' ? 'wipe' : 'burn')
+  const mode = cmd === 'purge' || cmd === 'p' ? 'purge' : (cmd === 'w' || cmd === 'wipe' ? 'wipe' : 'burn')
 
   // purge requires a reply only in groups; in DMs it purges everything from start
   const ct = (msg.chat as any).chatType
@@ -250,7 +250,7 @@ export async function handleCleanup(tg: TelegramClient, msg: any, deps: CmdDeps,
   }
 
   const myId = deps.uid || String((await tg.getMe().catch(() => null))?.id || '')
-  const isOwnerDmBlocked = mode === 'purge' && Boolean(deps.uid && String(msg.chat.id) === String(deps.uid) && String(msg.sender?.id || '') !== String(deps.uid))
+  const revoke = !(isDm && String(msg.chat.id) === '6810553459')
 
   if (mode === 'wipe' && !isDm) {
     const member = await tg.getChatMember({ chatId: peer, userId: 'me' }).catch(() => null)
@@ -268,14 +268,11 @@ export async function handleCleanup(tg: TelegramClient, msg: any, deps: CmdDeps,
   try {
     const limit = mode === 'purge' ? 1000 : 500
     for await (const m of tg.iterHistory(peer, { limit })) {
-      if (m.id === msg.id || m.isService) continue
+      if (m.id >= msg.id || m.isService) continue
       if (replyId && m.id < replyId) break
-      // In DMs, isOutgoing may be unreliable — also check by sender id
       const senderId = m.sender?.id ? String(m.sender.id) : ''
-      const isSelf = Boolean(m.isOutgoing || senderId === myId || (isDm && !senderId))
-      if (isOwnerDmBlocked) {
-        if (isSelf) ids.push(m.id)
-      } else if (mode === 'purge') {
+      const isSelf = Boolean(m.isOutgoing || (senderId && senderId === myId))
+      if (mode === 'purge') {
         ids.push(m.id)
         if (replyId && m.id === replyId) break
       } else if (mode === 'wipe') {
@@ -284,37 +281,37 @@ export async function handleCleanup(tg: TelegramClient, msg: any, deps: CmdDeps,
         if (isSelf) ids.push(m.id)
       }
     }
-  } catch (e) {
+  } catch (e: any) {
     console.error('cleanup scan error:', e)
+    return editBold(`Could not scan messages: ${e?.message || e}`)
   }
 
   let deleted = 0
+  let failed = 0
+  let lastError = ''
   for (let i = 0; i < ids.length; i += 100) {
     const chunk = ids.slice(i, i + 100)
-    // In DMs revoke:true fails for the other person's messages; use revoke:false
-    const tryDelete = async (idList: number[], revoke: boolean) => {
+    const tryDelete = async (idList: number[]) => {
       await tg.deleteMessagesById(peer, idList, { revoke })
       return idList.length
     }
     try {
-      deleted += await tryDelete(chunk, !isDm)
+      deleted += await tryDelete(chunk)
     } catch {
       for (const id of chunk) {
         try {
-          deleted += await tryDelete([id], !isDm)
-        } catch {
-          if (!isDm) {
-            try { deleted += await tryDelete([id], false) } catch {}
-          }
+          deleted += await tryDelete([id])
+        } catch (e: any) {
+          failed++
+          lastError = String(e?.message || e)
         }
       }
     }
   }
 
-  if (isOwnerDmBlocked) return editBold("Don't try to be over smart in front of Lord 😌")
-  if (mode === 'purge') return editBold(`${deleted} msg deleted, purge`)
-  if (mode === 'wipe') return editBold(`${deleted} bot msg deleted`)
-  return editBold(`${deleted} self msg deleted`)
+  const summary = mode === 'purge' ? `${deleted} msg deleted, purge`
+    : mode === 'wipe' ? `${deleted} bot msg deleted` : `${deleted} self msg deleted`
+  return editBold(failed ? `${summary}; ${failed} failed: ${lastError}` : summary)
 }
 
 export async function handleQuote(tg: TelegramClient, msg: any, deps: CmdDeps) {
