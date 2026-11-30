@@ -1171,13 +1171,13 @@ export class Userbot extends DurableObject<Env> {
           return
         }
 
-        const modM = textTrim.match(/^\.(kick|ban|mute|warn|promote|p|demote)(?:\s*(?:\+\s*)?([\s\S]*))?$/i)
+        const modM = textTrim.match(/^\.(kick|ban|mute|warn|promote|demote)(?:\s*(?:\+\s*)?([\s\S]*))?$/i)
         if (modM) {
           await handleMod(tg, msg, deps, modM[1].toLowerCase(), (modM[2] || '').trim())
           return
         }
 
-        const cleanM = textTrim.match(/^\.(purge|w|wipe|b|burn)(?:\s+([\s\S]*))?$/i)
+        const cleanM = textTrim.match(/^\.(purge|p|w|wipe|b|burn)(?:\s+([\s\S]*))?$/i)
         if (cleanM) {
           await handleCleanup(tg, msg, deps, cleanM[1].toLowerCase())
           return
@@ -1192,17 +1192,34 @@ export class Userbot extends DurableObject<Env> {
 
   async handle(tg: TelegramClient, msg: any, qIn: string, commandName = 'ai') {
     const peer = msg.chat.inputPeer || msg.chat.id
+    let question = qIn || (msg.replyToMessage?.id ? 'Replied message' : `.${commandName}`)
+    const shorten = (text: string, limit: number) => text.length <= limit
+      ? text
+      : text.slice(0, limit - 1).replace(/[\uD800-\uDBFF]$/, '') + '…'
+    const limitText = (formatted: ReturnType<typeof thtml>) => {
+      if (formatted.text.length <= 4096) return formatted
+      const text = shorten(formatted.text, 4096)
+      const end = text.length - 1
+      return {
+        text,
+        entities: formatted.entities?.filter(entity => entity.offset < end).map(entity => ({
+          ...entity,
+          length: Math.min(entity.length, end - entity.offset),
+        })),
+      }
+    }
     const edit = async (htmlStr: string) => {
+      htmlStr = `<b>Question:</b> ${esc(shorten(question, 1024))}\n\n${htmlStr}`
       try {
-        await tg.editMessage({ message: msg, text: thtml(htmlStr) })
+        await tg.editMessage({ message: msg, text: limitText(thtml(htmlStr)) })
       } catch {
         try {
-          await tg.editMessage({ chatId: peer, message: msg.id, text: thtml(htmlStr) })
+          await tg.editMessage({ chatId: peer, message: msg.id, text: limitText(thtml(htmlStr)) })
         } catch {
           try {
-            await tg.editMessage({ message: msg, text: html(htmlStr.replace(/\n/g, '<br>')) })
+            await tg.editMessage({ message: msg, text: limitText(html(htmlStr.replace(/\n/g, '<br>'))) })
           } catch {
-            await tg.editMessage({ chatId: peer, message: msg.id, text: stripTags(htmlStr) }).catch(() => {})
+            await tg.editMessage({ chatId: peer, message: msg.id, text: shorten(stripTags(htmlStr), 4096) }).catch(() => {})
           }
         }
       }
@@ -1220,6 +1237,7 @@ export class Userbot extends DurableObject<Env> {
         try {
           const [replied] = await tg.getMessages(peer, [msg.replyToMessage.id])
           if (replied) {
+            if (!qIn) question = replied.text || '[media]'
             const senderName = replied.sender?.displayName || replied.sender?.username || 'User'
             threadCtx = `[Replied message from ${senderName}: "${replied.text || '[media]'}" ]\n`
           }
